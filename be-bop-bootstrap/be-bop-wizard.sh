@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.23"
+readonly SCRIPT_VERSION="2.5.24"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -744,7 +744,7 @@ inspect_system_state() {
         log_debug "Found Node.js version: $node_version"
         if [[ "${node_version%%.*}" != "$NODEJS_MAJOR_VERSION" ]]; then
             log_info "Node.js v${node_version} is installed, v${NODEJS_MAJOR_VERSION} is expected — it will be replaced"
-        elif [[ "$(printf '%s\n' "$NODEJS_MIN_VERSION" "$node_version" | sort -V | head -n1)" != "$NODEJS_MIN_VERSION" ]]; then
+        elif ! nodejs_meets_minimum "$node_version"; then
             log_info "Node.js v${node_version} is installed, v${NODEJS_MIN_VERSION} or later is expected — it will be upgraded"
         else
             SYSTEM_STATE+=("nodejs_available")
@@ -2080,6 +2080,18 @@ install_nodejs() {
         update_package_lists
     fi
     run_privileged apt install -y nodejs
+
+    # A node installed outside apt, or a lagging mirror, would leave the old version in use.
+    hash -r
+    local node_version
+    node_version="$(node --version | sed 's/v//')"
+    if ! nodejs_meets_minimum "$node_version"; then
+        log_warn "Node.js is still v${node_version} ($(command -v node)), v${NODEJS_MIN_VERSION} or later is needed for its security fixes."
+    fi
+}
+
+nodejs_meets_minimum() {
+    [[ "$(printf '%s\n' "$NODEJS_MIN_VERSION" "$1" | sort -V | head -n1)" == "$NODEJS_MIN_VERSION" ]]
 }
 
 install_mongodb() {
@@ -2371,12 +2383,11 @@ nginx_package_versions() {
 
 upgrade_nginx() {
     log_info "Checking for nginx updates..."
-    local pkg packages=()
-    for pkg in nginx nginx-common nginx-core; do
-        if dpkg -s "$pkg" 2>/dev/null | grep -q '^Status: install ok installed'; then
-            packages+=("$pkg")
-        fi
-    done
+    # Every installed package built from nginx, modules included: their names vary between distributions.
+    local packages=()
+    # shellcheck disable=SC2016  # dpkg-query expands these, not the shell.
+    mapfile -t packages < <(dpkg-query -W -f='${source:Package} ${db:Status-Status} ${binary:Package}\n' |
+        awk '$1 == "nginx" && $2 == "installed" { print $3 }')
     if [[ ${#packages[@]} -eq 0 ]]; then
         log_debug "No nginx package to update"
         return 0
@@ -2384,9 +2395,15 @@ upgrade_nginx() {
 
     local before
     before="$(nginx_package_versions "${packages[@]}")"
-    update_package_lists
+    # A broken repository or a busy package manager must not block the rest of the run.
+    if ! update_package_lists; then
+        log_warn "Could not refresh every package list, an nginx update may be missed."
+    fi
     # An nginx.conf edited by the operator is kept, rather than stopping the run on a question about it.
-    run_privileged apt install -y --only-upgrade -o Dpkg::Options::=--force-confold "${packages[@]}"
+    if ! run_privileged apt install -y --only-upgrade \
+        -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 "${packages[@]}"; then
+        log_warn "nginx could not be updated, see the apt error above. Please run the wizard again once it is solved."
+    fi
 
     # Restarting only for a new version leaves open connections alone when there was nothing to install.
     if [[ "$(nginx_package_versions "${packages[@]}")" != "$before" ]] && has_fact nginx_running; then
