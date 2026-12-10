@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.18"
+readonly SCRIPT_VERSION="2.5.27"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -71,6 +71,8 @@ readonly SERVICE_TEST_START_WAIT_SECONDS=3
 # script “safe”: For example, the previous version repositories can only be removed if
 # a newer version is already installed.
 readonly NODEJS_MAJOR_VERSION=24
+# Older releases of this major miss security fixes, so a run upgrades them.
+readonly NODEJS_MIN_VERSION="24.24.0"
 readonly MONGODB_VERSION="8.0"
 readonly PHOENIXD_VERSION="0.9.1"
 readonly GARAGE_VERSION="2.2.0"
@@ -117,6 +119,7 @@ trap 'die_unexpected_error_in_function $LINENO' ERR
 # Global configuration
 ALLOW_ROOT=false
 DRY_RUN=false
+NO_REDIRECT_DOMAIN=false
 RUN_NON_INTERACTIVE=false
 SHELL_IS_INTERACTIVE=$([ -t 0 ] && [ -t 2 ] && echo true || echo false)
 VERBOSE=false
@@ -344,7 +347,10 @@ DESCRIPTION:
 COMMON OPTIONS:
     --domain <FQDN>         Domain name for be-BOP installation
     --email <address>       Contact email for Let's Encrypt registration
-    --redirect-domain <FQDN>  Extra domain that redirects to main (repeatable)
+    --redirect-domain <FQDN>  Extra domain that redirects to main (repeatable).
+                              A later run keeps them; giving the option again
+                              replaces the whole list.
+    --no-redirect-domain    Remove the redirect domains of the existing install
 
 MORE OPTIONS:
     --allow-root            Allow running as root (discouraged)
@@ -403,6 +409,10 @@ parse_cli_arguments() {
                 show_help
                 exit $EXIT_SUCCESS
                 ;;
+            --no-redirect-domain)
+                NO_REDIRECT_DOMAIN=true
+                shift
+                ;;
             --non-interactive)
                 RUN_NON_INTERACTIVE=true
                 shift
@@ -424,6 +434,10 @@ parse_cli_arguments() {
                 ;;
         esac
     done
+
+    if [[ "$NO_REDIRECT_DOMAIN" = true && ${#REDIRECT_DOMAINS[@]} -gt 0 ]]; then
+        die $EXIT_ERROR $LINENO "--redirect-domain and --no-redirect-domain cannot be used together"
+    fi
 
     # Validate required arguments
     if [[ -n "${DOMAIN:-}" ]]; then
@@ -573,7 +587,7 @@ wizard_file_fingerprint() {
     local template_rev
     case "${1:-bebop_config}" in
         bebop_config) template_rev="2026022302" ;;
-        nginx_config) template_rev="2026111801" ;;
+        nginx_config) template_rev="2026121001" ;;
         bebop_cli_wrapper) template_rev="2026010601" ;;
         bebop_cli_sudoers) template_rev="2026010601" ;;
     esac
@@ -640,10 +654,20 @@ inspect_system_state() {
 
     # Compute derived domain facts
     if [[ -n "${DOMAIN:-}" ]]; then
-        local base="${DOMAIN#www.}" redir=("${REDIRECT_DOMAINS[@]:-}")
+        local base="${DOMAIN#www.}" redir=()
         SYSTEM_STATE+=("bebop_domain=${DOMAIN}" "s3_domain=s3.${base}")
+        if [[ ${#REDIRECT_DOMAINS[@]} -gt 0 ]]; then
+            redir=("${REDIRECT_DOMAINS[@]}")
+        elif [[ "$NO_REDIRECT_DOMAIN" != true ]]; then
+            # Rewriting the site without them would also drop them from the certificate.
+            read -ra redir <<< "$(installed_redirect_domains "$DOMAIN")"
+            if [[ ${#redir[@]} -gt 0 ]]; then
+                log_info "Keeping the redirect domains of the existing install: ${redir[*]} (--no-redirect-domain removes them)"
+            fi
+        fi
         [[ "$DOMAIN" != "$base" ]] && redir+=("$base")
-        [[ ${#redir[@]} -gt 0 ]] && SYSTEM_STATE+=("redirect_domains=${redir[*]}")
+        # Set even when empty: writing the nginx site reads it.
+        SYSTEM_STATE+=("redirect_domains=$(printf '%s\n' "${redir[@]}" | awk '!seen[$0]++' | paste -sd' ' -)")
     fi
 
     # We piggy-back on Debian's architecture naming convention, but our use is
@@ -729,24 +753,23 @@ inspect_system_state() {
     log_debug "Available tools: ${AVAILABLE_TOOLS[*]}"
 
     # Check repositories
-    if [[ -f /etc/apt/sources.list.d/nodesource.list ]]; then
+    # A list naming another major would reinstall the version we are leaving.
+    if grep -qs "node_${NODEJS_MAJOR_VERSION}\.x" /etc/apt/sources.list.d/nodesource.list; then
         SYSTEM_STATE+=("nodejs_repo_configured")
     fi
 
     # Check installed packages
-    # The fact means "the expected major is installed", not "some node is
-    # present". It used to be set on the mere existence of the binary, with
-    # the version read, logged at debug level and discarded. A host that
-    # already had Node therefore skipped both the repository configuration
-    # and the install, so a change of NODEJS_MAJOR_VERSION never reached it
-    # — and the run still reported success.
+    # The fact means "a node that is good enough", not "some node is present",
+    # so that an older one gets replaced.
     if command -v node >/dev/null 2>&1; then
         local node_version=$(node --version | sed 's/v//')
         log_debug "Found Node.js version: $node_version"
-        if [[ "${node_version%%.*}" == "$NODEJS_MAJOR_VERSION" ]]; then
-            SYSTEM_STATE+=("nodejs_available")
-        else
+        if [[ "${node_version%%.*}" != "$NODEJS_MAJOR_VERSION" ]]; then
             log_info "Node.js v${node_version} is installed, v${NODEJS_MAJOR_VERSION} is expected — it will be replaced"
+        elif ! nodejs_meets_minimum "$node_version"; then
+            log_info "Node.js v${node_version} is installed, v${NODEJS_MIN_VERSION} or later is expected — it will be upgraded"
+        else
+            SYSTEM_STATE+=("nodejs_available")
         fi
     fi
 
@@ -1046,6 +1069,16 @@ validate_bebop_config_domain() {
     return 0
 }
 
+# The names of the block of the nginx site that redirects to the given domain.
+installed_redirect_domains() {
+    local site=/etc/nginx/sites-available/be-BOP.conf
+    [[ -f "$site" ]] || return 0
+    awk -v target="https://$1\$request_uri;" '
+        $1 == "server_name" { sub(/;.*/, ""); $1 = ""; names = $0; next }
+        $1 == "return" && $2 == "307" && $3 == target { print names }
+    ' "$site" | xargs
+}
+
 domains_for_nginx() {
     echo "$(get_fact bebop_domain) $(get_fact s3_domain) $(get_fact redirect_domains 2>/dev/null || true)"
 }
@@ -1211,7 +1244,9 @@ check_os_supported_by_wizard() {
     local os_release="$(get_fact os_release)"
     case "$os_name-$os_release" in
         debian-bookworm) ;;
-        debian-bullseye) ;;
+        debian-bullseye)
+            log_warn "Debian 11 (bullseye) no longer gets free security support (it ended on 2026-08-31). Please plan an upgrade to Debian 12 or later."
+            ;;
         debian-buster) ;;
         debian-jessie) ;;
         debian-stretch) ;;
@@ -1237,6 +1272,7 @@ check_os_supported_by_wizard() {
         "configure_nodejs_repo"
         "install_mongodb"
         "install_nodejs"
+        "upgrade_nginx"
     )
     for task in "${tasks_requiring_apt[@]}"; do
         if [[ "${TASK_PLAN[*]}" =~ "$task" ]] && ! has_tool apt; then
@@ -1275,10 +1311,9 @@ plan_setup_tasks() {
 
     # Smart cascading logic for Node.js
     if ! has_fact "nodejs_available"; then
-        # The repository is repointed here even when nodesource.list already
-        # exists. That file names a major, and when it names the previous one
-        # keeping it would reinstall the very version we are leaving.
-        TASK_PLAN+=("configure_nodejs_repo")
+        if ! has_fact "nodejs_repo_configured"; then
+            TASK_PLAN+=("configure_nodejs_repo")
+        fi
         TASK_PLAN+=("install_nodejs")
     fi
 
@@ -1332,6 +1367,11 @@ plan_setup_tasks() {
             TASK_PLAN+=("start_and_enable_mongodb")
         fi
         TASK_PLAN+=("initialize_mongodb_rs")
+    fi
+
+    # Every run asks for nginx updates: nothing else brings a security fix to an installed package.
+    if has_tool nginx && has_tool apt; then
+        TASK_PLAN+=("upgrade_nginx")
     fi
 
     # Smart cascading logic for nginx and be-BOP site
@@ -1425,6 +1465,9 @@ plan_setup_tasks() {
     if ! has_fact "bebop_running"; then
         TASK_PLAN+=("start_and_enable_bebop")
     elif [[ "${TASK_PLAN[*]}" =~ "write_bebop_configuration" ]]; then
+        TASK_PLAN+=("restart_bebop")
+    elif [[ "${TASK_PLAN[*]}" =~ "install_nodejs" ]] && [[ ! "${TASK_PLAN[*]}" =~ "restart_bebop" ]]; then
+        # The running process keeps the old Node.js until it is restarted.
         TASK_PLAN+=("restart_bebop")
     fi
 
@@ -1710,7 +1753,7 @@ summarize_state_and_plan() {
         elif has_fact "nodejs_available"; then
             echo "⚠ installed but pnpm missing"
         elif has_fact "nodejs_repo_configured"; then
-            echo "⚠ repository configured but not installed"
+            echo "⚠ repository configured, Node.js missing or outdated"
         else
             echo "✗ missing"
         fi
@@ -1885,7 +1928,7 @@ describe_task() {
         "configure_bebop_site") echo "Configure be-BOP nginx site" ;;
         "configure_garage_hardening_overrides") echo "Apply security hardening to Garage service" ;;
         "configure_mongodb_repo") echo "Configure MongoDB 8.0 repository" ;;
-        "configure_nodejs_repo") echo "Configure Node.js 22 repository" ;;
+        "configure_nodejs_repo") echo "Configure Node.js ${NODEJS_MAJOR_VERSION} repository" ;;
         "configure_phoenixd_hardening_overrides") echo "Apply security hardening to phoenixd service" ;;
         "enable_corepack") echo "Enable corepack and install pnpm" ;;
         "initialize_mongodb_rs") echo "Initialize MongoDB replica set" ;;
@@ -1912,6 +1955,7 @@ describe_task() {
         "start_and_enable_nginx") echo "Start and enable nginx service" ;;
         "start_and_enable_phoenixd") echo "Start and enable phoenixd service" ;;
         "remove_legacy_minio") echo "Remove legacy MinIO (service, binary, data)" ;;
+        "upgrade_nginx") echo "Update nginx if a newer version is available" ;;
         "write_bebop_configuration") echo "Write be-BOP configuration" ;;
         "write_garage_configuration") echo "Write Garage configuration" ;;
         *)
@@ -1961,6 +2005,7 @@ run_task() {
         "start_and_enable_nginx") start_and_enable_nginx ;;
         "start_and_enable_phoenixd") start_and_enable_phoenixd ;;
         "remove_legacy_minio") remove_legacy_minio ;;
+        "upgrade_nginx") upgrade_nginx ;;
         "write_bebop_configuration") write_bebop_configuration ;;
         "write_garage_configuration") write_garage_configuration ;;
         *) die $EXIT_ERROR $LINENO "Unable to execute task: $1" ;;
@@ -2062,7 +2107,23 @@ EOF
 
 install_nodejs() {
     log_info "Installing Node.js..."
+    # Without fresh lists apt would find nothing newer than the installed version.
+    if [[ ! "${TASK_PLAN[*]}" =~ "configure_nodejs_repo" ]]; then
+        update_package_lists
+    fi
     run_privileged apt install -y nodejs
+
+    # A node installed outside apt, or a lagging mirror, would leave the old version in use.
+    hash -r
+    local node_version
+    node_version="$(node --version | sed 's/v//')"
+    if ! nodejs_meets_minimum "$node_version"; then
+        log_warn "Node.js is still v${node_version} ($(command -v node)), v${NODEJS_MIN_VERSION} or later is needed for its security fixes."
+    fi
+}
+
+nodejs_meets_minimum() {
+    [[ "$(printf '%s\n' "$NODEJS_MIN_VERSION" "$1" | sort -V | head -n1)" == "$NODEJS_MIN_VERSION" ]]
 }
 
 install_mongodb() {
@@ -2211,6 +2272,7 @@ EOF
 # The sites in this file are managed by be-bop-wizard
 # wizard-fingerprint: @file_fingerprint@
 # HTTP/2 stays off until the distributions ship nginx with the fixes of CVE-2026-123633 and CVE-2026-123007.
+# TLS 1.3 stays off until the distributions ship nginx with the fix of CVE-2026-141128.
 
 server {
     listen 80;
@@ -2231,7 +2293,7 @@ server {
     ssl_certificate_key @ssl_certificate_key@;
 
     # Mozilla's "Intermediate" SSL configuration
-    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_protocols TLSv1.2;
     ssl_ecdh_curve X25519:prime256v1:secp384r1;
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305;
     ssl_session_timeout 1d;
@@ -2275,7 +2337,7 @@ server {
     ssl_certificate_key @ssl_certificate_key@;
 
     # Mozilla's "Intermediate" SSL configuration
-    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_protocols TLSv1.2;
     ssl_ecdh_curve X25519:prime256v1:secp384r1;
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305;
     ssl_session_timeout 1d;
@@ -2314,6 +2376,7 @@ server {
     server_name ${redir};
     ssl_certificate     ${ssl_cert};
     ssl_certificate_key ${ssl_key};
+    ssl_protocols TLSv1.2;
     return 307 https://${domain}\$request_uri;
 }
 EOF
@@ -2343,6 +2406,41 @@ restart_nginx() {
     log_info "Restarting nginx with its new configuration..."
     run_privileged nginx -t
     run_privileged systemctl restart nginx
+}
+
+nginx_package_versions() {
+    # shellcheck disable=SC2016  # dpkg-query expands these, not the shell.
+    dpkg-query -W -f='${Package}=${Version} ' "$@"
+}
+
+upgrade_nginx() {
+    log_info "Checking for nginx updates..."
+    # Every installed package built from nginx, modules included: their names vary between distributions.
+    local packages=()
+    # shellcheck disable=SC2016  # dpkg-query expands these, not the shell.
+    mapfile -t packages < <(dpkg-query -W -f='${source:Package} ${db:Status-Status} ${binary:Package}\n' |
+        awk '$1 == "nginx" && $2 == "installed" { print $3 }')
+    if [[ ${#packages[@]} -eq 0 ]]; then
+        log_debug "No nginx package to update"
+        return 0
+    fi
+
+    local before
+    before="$(nginx_package_versions "${packages[@]}")"
+    # A broken repository or a busy package manager must not block the rest of the run.
+    if ! update_package_lists; then
+        log_warn "Could not refresh every package list, an nginx update may be missed."
+    fi
+    # An nginx.conf edited by the operator is kept, rather than stopping the run on a question about it.
+    if ! run_privileged apt install -y --only-upgrade \
+        -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120 "${packages[@]}"; then
+        log_warn "nginx could not be updated, see the apt error above. Please run the wizard again once it is solved."
+    fi
+
+    # Restarting only for a new version leaves open connections alone when there was nothing to install.
+    if [[ "$(nginx_package_versions "${packages[@]}")" != "$before" ]] && has_fact nginx_running; then
+        restart_nginx
+    fi
 }
 
 provision_ssl_cert() {
