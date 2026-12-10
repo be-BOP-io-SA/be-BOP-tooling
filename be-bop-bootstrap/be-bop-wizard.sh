@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.18"
+readonly SCRIPT_VERSION="2.5.20"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -573,7 +573,7 @@ wizard_file_fingerprint() {
     local template_rev
     case "${1:-bebop_config}" in
         bebop_config) template_rev="2026022302" ;;
-        nginx_config) template_rev="2026111801" ;;
+        nginx_config) template_rev="2026121001" ;;
         bebop_cli_wrapper) template_rev="2026010601" ;;
         bebop_cli_sudoers) template_rev="2026010601" ;;
     esac
@@ -2211,6 +2211,7 @@ EOF
 # The sites in this file are managed by be-bop-wizard
 # wizard-fingerprint: @file_fingerprint@
 # HTTP/2 stays off until the distributions ship nginx with the fixes of CVE-2026-123633 and CVE-2026-123007.
+# TLS 1.3 stays off until the distributions ship nginx with the fix of CVE-2026-141128.
 
 server {
     listen 80;
@@ -2231,7 +2232,7 @@ server {
     ssl_certificate_key @ssl_certificate_key@;
 
     # Mozilla's "Intermediate" SSL configuration
-    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_protocols TLSv1.2;
     ssl_ecdh_curve X25519:prime256v1:secp384r1;
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305;
     ssl_session_timeout 1d;
@@ -2275,7 +2276,7 @@ server {
     ssl_certificate_key @ssl_certificate_key@;
 
     # Mozilla's "Intermediate" SSL configuration
-    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_protocols TLSv1.2;
     ssl_ecdh_curve X25519:prime256v1:secp384r1;
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305;
     ssl_session_timeout 1d;
@@ -2314,6 +2315,7 @@ server {
     server_name ${redir};
     ssl_certificate     ${ssl_cert};
     ssl_certificate_key ${ssl_key};
+    ssl_protocols TLSv1.2;
     return 307 https://${domain}\$request_uri;
 }
 EOF
