@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.20"
+readonly SCRIPT_VERSION="2.5.21"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -1237,6 +1237,7 @@ check_os_supported_by_wizard() {
         "configure_nodejs_repo"
         "install_mongodb"
         "install_nodejs"
+        "upgrade_nginx"
     )
     for task in "${tasks_requiring_apt[@]}"; do
         if [[ "${TASK_PLAN[*]}" =~ "$task" ]] && ! has_tool apt; then
@@ -1332,6 +1333,11 @@ plan_setup_tasks() {
             TASK_PLAN+=("start_and_enable_mongodb")
         fi
         TASK_PLAN+=("initialize_mongodb_rs")
+    fi
+
+    # Every run asks for nginx updates: nothing else brings a security fix to an installed package.
+    if has_tool nginx && has_tool apt; then
+        TASK_PLAN+=("upgrade_nginx")
     fi
 
     # Smart cascading logic for nginx and be-BOP site
@@ -1912,6 +1918,7 @@ describe_task() {
         "start_and_enable_nginx") echo "Start and enable nginx service" ;;
         "start_and_enable_phoenixd") echo "Start and enable phoenixd service" ;;
         "remove_legacy_minio") echo "Remove legacy MinIO (service, binary, data)" ;;
+        "upgrade_nginx") echo "Update nginx if a newer version is available" ;;
         "write_bebop_configuration") echo "Write be-BOP configuration" ;;
         "write_garage_configuration") echo "Write Garage configuration" ;;
         *)
@@ -1961,6 +1968,7 @@ run_task() {
         "start_and_enable_nginx") start_and_enable_nginx ;;
         "start_and_enable_phoenixd") start_and_enable_phoenixd ;;
         "remove_legacy_minio") remove_legacy_minio ;;
+        "upgrade_nginx") upgrade_nginx ;;
         "write_bebop_configuration") write_bebop_configuration ;;
         "write_garage_configuration") write_garage_configuration ;;
         *) die $EXIT_ERROR $LINENO "Unable to execute task: $1" ;;
@@ -2345,6 +2353,36 @@ restart_nginx() {
     log_info "Restarting nginx with its new configuration..."
     run_privileged nginx -t
     run_privileged systemctl restart nginx
+}
+
+nginx_package_versions() {
+    # shellcheck disable=SC2016  # dpkg-query expands these, not the shell.
+    dpkg-query -W -f='${Package}=${Version} ' "$@"
+}
+
+upgrade_nginx() {
+    log_info "Checking for nginx updates..."
+    local pkg packages=()
+    for pkg in nginx nginx-common nginx-core; do
+        if dpkg -s "$pkg" 2>/dev/null | grep -q '^Status: install ok installed'; then
+            packages+=("$pkg")
+        fi
+    done
+    if [[ ${#packages[@]} -eq 0 ]]; then
+        log_debug "No nginx package to update"
+        return 0
+    fi
+
+    local before
+    before="$(nginx_package_versions "${packages[@]}")"
+    update_package_lists
+    # An nginx.conf edited by the operator is kept, rather than stopping the run on a question about it.
+    run_privileged apt install -y --only-upgrade -o Dpkg::Options::=--force-confold "${packages[@]}"
+
+    # Restarting only for a new version leaves open connections alone when there was nothing to install.
+    if [[ "$(nginx_package_versions "${packages[@]}")" != "$before" ]] && has_fact nginx_running; then
+        restart_nginx
+    fi
 }
 
 provision_ssl_cert() {
