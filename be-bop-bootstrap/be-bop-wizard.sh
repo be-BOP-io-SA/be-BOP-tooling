@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.22"
+readonly SCRIPT_VERSION="2.5.23"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -1212,7 +1212,9 @@ check_os_supported_by_wizard() {
     local os_release="$(get_fact os_release)"
     case "$os_name-$os_release" in
         debian-bookworm) ;;
-        debian-bullseye) ;;
+        debian-bullseye)
+            log_warn "Debian 11 (bullseye) no longer gets free security support (it ended on 2026-08-31), and nginx.org publishes no packages for it. Please plan an upgrade to Debian 12 or later."
+            ;;
         debian-buster) ;;
         debian-jessie) ;;
         debian-stretch) ;;
