@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.24"
+readonly SCRIPT_VERSION="2.5.25"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -119,6 +119,7 @@ trap 'die_unexpected_error_in_function $LINENO' ERR
 # Global configuration
 ALLOW_ROOT=false
 DRY_RUN=false
+NO_REDIRECT_DOMAIN=false
 RUN_NON_INTERACTIVE=false
 SHELL_IS_INTERACTIVE=$([ -t 0 ] && [ -t 2 ] && echo true || echo false)
 VERBOSE=false
@@ -346,7 +347,10 @@ DESCRIPTION:
 COMMON OPTIONS:
     --domain <FQDN>         Domain name for be-BOP installation
     --email <address>       Contact email for Let's Encrypt registration
-    --redirect-domain <FQDN>  Extra domain that redirects to main (repeatable)
+    --redirect-domain <FQDN>  Extra domain that redirects to main (repeatable).
+                              A later run keeps them; giving the option again
+                              replaces the whole list.
+    --no-redirect-domain    Remove the redirect domains of the existing install
 
 MORE OPTIONS:
     --allow-root            Allow running as root (discouraged)
@@ -405,6 +409,10 @@ parse_cli_arguments() {
                 show_help
                 exit $EXIT_SUCCESS
                 ;;
+            --no-redirect-domain)
+                NO_REDIRECT_DOMAIN=true
+                shift
+                ;;
             --non-interactive)
                 RUN_NON_INTERACTIVE=true
                 shift
@@ -426,6 +434,10 @@ parse_cli_arguments() {
                 ;;
         esac
     done
+
+    if [[ "$NO_REDIRECT_DOMAIN" = true && ${#REDIRECT_DOMAINS[@]} -gt 0 ]]; then
+        die $EXIT_ERROR $LINENO "--redirect-domain and --no-redirect-domain cannot be used together"
+    fi
 
     # Validate required arguments
     if [[ -n "${DOMAIN:-}" ]]; then
@@ -642,10 +654,21 @@ inspect_system_state() {
 
     # Compute derived domain facts
     if [[ -n "${DOMAIN:-}" ]]; then
-        local base="${DOMAIN#www.}" redir=("${REDIRECT_DOMAINS[@]:-}")
+        local base="${DOMAIN#www.}" redir=()
         SYSTEM_STATE+=("bebop_domain=${DOMAIN}" "s3_domain=s3.${base}")
+        if [[ ${#REDIRECT_DOMAINS[@]} -gt 0 ]]; then
+            redir=("${REDIRECT_DOMAINS[@]}")
+        elif [[ "$NO_REDIRECT_DOMAIN" != true ]]; then
+            # Rewriting the site without them would also drop them from the certificate.
+            read -ra redir <<< "$(installed_redirect_domains "$DOMAIN")"
+            if [[ ${#redir[@]} -gt 0 ]]; then
+                log_info "Keeping the redirect domains of the existing install: ${redir[*]} (--no-redirect-domain removes them)"
+            fi
+        fi
         [[ "$DOMAIN" != "$base" ]] && redir+=("$base")
-        [[ ${#redir[@]} -gt 0 ]] && SYSTEM_STATE+=("redirect_domains=${redir[*]}")
+        if [[ ${#redir[@]} -gt 0 ]]; then
+            SYSTEM_STATE+=("redirect_domains=$(printf '%s\n' "${redir[@]}" | awk '!seen[$0]++' | paste -sd' ' -)")
+        fi
     fi
 
     # We piggy-back on Debian's architecture naming convention, but our use is
@@ -1045,6 +1068,16 @@ validate_bebop_config_domain() {
     fi
 
     return 0
+}
+
+# The names of the block of the nginx site that redirects to the given domain.
+installed_redirect_domains() {
+    local site=/etc/nginx/sites-available/be-BOP.conf
+    [[ -f "$site" ]] || return 0
+    awk -v target="https://$1\$request_uri;" '
+        $1 == "server_name" { sub(/;.*/, ""); $1 = ""; names = $0; next }
+        $1 == "return" && $2 == "307" && $3 == target { print names }
+    ' "$site" | xargs
 }
 
 domains_for_nginx() {
