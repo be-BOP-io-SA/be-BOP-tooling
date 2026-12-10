@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.21"
+readonly SCRIPT_VERSION="2.5.22"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -71,6 +71,8 @@ readonly SERVICE_TEST_START_WAIT_SECONDS=3
 # script “safe”: For example, the previous version repositories can only be removed if
 # a newer version is already installed.
 readonly NODEJS_MAJOR_VERSION=24
+# Older releases of this major miss security fixes, so a run upgrades them.
+readonly NODEJS_MIN_VERSION="24.24.0"
 readonly MONGODB_VERSION="8.0"
 readonly PHOENIXD_VERSION="0.9.1"
 readonly GARAGE_VERSION="2.2.0"
@@ -729,24 +731,23 @@ inspect_system_state() {
     log_debug "Available tools: ${AVAILABLE_TOOLS[*]}"
 
     # Check repositories
-    if [[ -f /etc/apt/sources.list.d/nodesource.list ]]; then
+    # A list naming another major would reinstall the version we are leaving.
+    if grep -qs "node_${NODEJS_MAJOR_VERSION}\.x" /etc/apt/sources.list.d/nodesource.list; then
         SYSTEM_STATE+=("nodejs_repo_configured")
     fi
 
     # Check installed packages
-    # The fact means "the expected major is installed", not "some node is
-    # present". It used to be set on the mere existence of the binary, with
-    # the version read, logged at debug level and discarded. A host that
-    # already had Node therefore skipped both the repository configuration
-    # and the install, so a change of NODEJS_MAJOR_VERSION never reached it
-    # — and the run still reported success.
+    # The fact means "a node that is good enough", not "some node is present",
+    # so that an older one gets replaced.
     if command -v node >/dev/null 2>&1; then
         local node_version=$(node --version | sed 's/v//')
         log_debug "Found Node.js version: $node_version"
-        if [[ "${node_version%%.*}" == "$NODEJS_MAJOR_VERSION" ]]; then
-            SYSTEM_STATE+=("nodejs_available")
-        else
+        if [[ "${node_version%%.*}" != "$NODEJS_MAJOR_VERSION" ]]; then
             log_info "Node.js v${node_version} is installed, v${NODEJS_MAJOR_VERSION} is expected — it will be replaced"
+        elif [[ "$(printf '%s\n' "$NODEJS_MIN_VERSION" "$node_version" | sort -V | head -n1)" != "$NODEJS_MIN_VERSION" ]]; then
+            log_info "Node.js v${node_version} is installed, v${NODEJS_MIN_VERSION} or later is expected — it will be upgraded"
+        else
+            SYSTEM_STATE+=("nodejs_available")
         fi
     fi
 
@@ -1276,10 +1277,9 @@ plan_setup_tasks() {
 
     # Smart cascading logic for Node.js
     if ! has_fact "nodejs_available"; then
-        # The repository is repointed here even when nodesource.list already
-        # exists. That file names a major, and when it names the previous one
-        # keeping it would reinstall the very version we are leaving.
-        TASK_PLAN+=("configure_nodejs_repo")
+        if ! has_fact "nodejs_repo_configured"; then
+            TASK_PLAN+=("configure_nodejs_repo")
+        fi
         TASK_PLAN+=("install_nodejs")
     fi
 
@@ -1431,6 +1431,9 @@ plan_setup_tasks() {
     if ! has_fact "bebop_running"; then
         TASK_PLAN+=("start_and_enable_bebop")
     elif [[ "${TASK_PLAN[*]}" =~ "write_bebop_configuration" ]]; then
+        TASK_PLAN+=("restart_bebop")
+    elif [[ "${TASK_PLAN[*]}" =~ "install_nodejs" ]] && [[ ! "${TASK_PLAN[*]}" =~ "restart_bebop" ]]; then
+        # The running process keeps the old Node.js until it is restarted.
         TASK_PLAN+=("restart_bebop")
     fi
 
@@ -1716,7 +1719,7 @@ summarize_state_and_plan() {
         elif has_fact "nodejs_available"; then
             echo "⚠ installed but pnpm missing"
         elif has_fact "nodejs_repo_configured"; then
-            echo "⚠ repository configured but not installed"
+            echo "⚠ repository configured, Node.js missing or outdated"
         else
             echo "✗ missing"
         fi
@@ -1891,7 +1894,7 @@ describe_task() {
         "configure_bebop_site") echo "Configure be-BOP nginx site" ;;
         "configure_garage_hardening_overrides") echo "Apply security hardening to Garage service" ;;
         "configure_mongodb_repo") echo "Configure MongoDB 8.0 repository" ;;
-        "configure_nodejs_repo") echo "Configure Node.js 22 repository" ;;
+        "configure_nodejs_repo") echo "Configure Node.js ${NODEJS_MAJOR_VERSION} repository" ;;
         "configure_phoenixd_hardening_overrides") echo "Apply security hardening to phoenixd service" ;;
         "enable_corepack") echo "Enable corepack and install pnpm" ;;
         "initialize_mongodb_rs") echo "Initialize MongoDB replica set" ;;
@@ -2070,6 +2073,10 @@ EOF
 
 install_nodejs() {
     log_info "Installing Node.js..."
+    # Without fresh lists apt would find nothing newer than the installed version.
+    if [[ ! "${TASK_PLAN[*]}" =~ "configure_nodejs_repo" ]]; then
+        update_package_lists
+    fi
     run_privileged apt install -y nodejs
 }
 
