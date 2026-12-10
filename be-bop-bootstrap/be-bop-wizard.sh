@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.26"
+readonly SCRIPT_VERSION="2.5.27"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -666,9 +666,8 @@ inspect_system_state() {
             fi
         fi
         [[ "$DOMAIN" != "$base" ]] && redir+=("$base")
-        if [[ ${#redir[@]} -gt 0 ]]; then
-            SYSTEM_STATE+=("redirect_domains=$(printf '%s\n' "${redir[@]}" | awk '!seen[$0]++' | paste -sd' ' -)")
-        fi
+        # Set even when empty: writing the nginx site reads it.
+        SYSTEM_STATE+=("redirect_domains=$(printf '%s\n' "${redir[@]}" | awk '!seen[$0]++' | paste -sd' ' -)")
     fi
 
     # We piggy-back on Debian's architecture naming convention, but our use is
