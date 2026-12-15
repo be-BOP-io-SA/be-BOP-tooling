@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.18"
+readonly SCRIPT_VERSION="2.5.19"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -848,6 +848,13 @@ inspect_system_state() {
 
     if [[ -f /usr/local/bin/phoenixd ]]; then
         SYSTEM_STATE+=("phoenixd_installed")
+        # The stowed link resolves to /usr/local/phoenixd/phoenixd-<version>/bin/phoenixd.
+        # A binary installed by other means yields no version fact and is left alone.
+        local phoenixd_target
+        phoenixd_target="$(readlink -f /usr/local/bin/phoenixd)"
+        if [[ "$phoenixd_target" =~ ^/usr/local/phoenixd/phoenixd-([^/]+)/bin/phoenixd$ ]]; then
+            SYSTEM_STATE+=("phoenixd_version=${BASH_REMATCH[1]}")
+        fi
     fi
 
     if [[ -f /usr/local/bin/garage ]]; then
@@ -1369,8 +1376,17 @@ plan_setup_tasks() {
         fi
     fi
 
+    # An installed phoenixd whose version differs from PHOENIXD_VERSION is
+    # upgraded: bumping PHOENIXD_VERSION must reach hosts already installed,
+    # not only fresh ones. Only the binary changes; the seed and the data
+    # under /var/lib/phoenixd are not touched.
+    local phoenixd_outdated=false
+    if has_fact "phoenixd_version" && [[ "$(get_fact "phoenixd_version")" != "$PHOENIXD_VERSION" ]]; then
+        phoenixd_outdated=true
+    fi
+
     if ! has_fact "phoenixd_running"; then
-        if ! has_fact "phoenixd_installed"; then
+        if ! has_fact "phoenixd_installed" || [[ "$phoenixd_outdated" = true ]]; then
             TASK_PLAN+=("install_phoenixd")
         fi
         TASK_PLAN+=("install_phoenixd_service")
@@ -1378,6 +1394,9 @@ plan_setup_tasks() {
             TASK_PLAN+=("configure_phoenixd_hardening_overrides")
         fi
         TASK_PLAN+=("start_and_enable_phoenixd")
+    elif [[ "$phoenixd_outdated" = true ]]; then
+        TASK_PLAN+=("install_phoenixd")
+        TASK_PLAN+=("restart_phoenixd")
     fi
 
     # Update CLI if wrapper fingerprint doesn't match OR version is wrong/missing
@@ -1818,6 +1837,7 @@ task_requires_systemd_operational() {
         restart_nginx) ;;
         restart_bebop) ;;
         restart_garage) ;;
+        restart_phoenixd) ;;
         start_and_enable_bebop) ;;
         start_and_enable_garage) ;;
         start_and_enable_nginx) ;;
@@ -1905,6 +1925,7 @@ describe_task() {
         "restart_nginx") echo "Restart nginx with its new configuration" ;;
         "restart_bebop") echo "Restart be-BOP service" ;;
         "restart_garage") echo "Restart Garage service" ;;
+        "restart_phoenixd") echo "Restart phoenixd on its upgraded binary" ;;
         "setup_bebop_directory_permissions") echo "Set up be-BOP directory permissions" ;;
         "start_and_enable_bebop") echo "Start and enable be-BOP service" ;;
         "start_and_enable_garage") echo "Start and enable Garage service" ;;
@@ -1954,6 +1975,7 @@ run_task() {
         "restart_nginx") restart_nginx ;;
         "restart_bebop") restart_bebop ;;
         "restart_garage") restart_garage ;;
+        "restart_phoenixd") restart_phoenixd ;;
         "setup_bebop_directory_permissions") setup_bebop_directory_permissions ;;
         "start_and_enable_bebop") start_and_enable_bebop ;;
         "start_and_enable_garage") start_and_enable_garage ;;
@@ -3206,6 +3228,11 @@ restart_garage() {
     run_privileged systemctl restart garage
 }
 
+restart_phoenixd() {
+    log_info "Restarting phoenixd on phoenixd ${PHOENIXD_VERSION}..."
+    run_privileged systemctl restart phoenixd
+}
+
 start_and_enable_bebop() {
     log_info "Starting and enabling be-BOP service..."
     run_privileged systemctl enable bebop
@@ -3357,7 +3384,9 @@ summarize_results() {
     fi
     echo ""
 
-    if [[ "${TASK_PLAN[*]}" =~ "install_phoenixd" ]] || [[ "${TASK_PLAN[*]}" =~ "install_phoenixd_service" ]]; then
+    # Only when phoenixd was set up during this run, not on a mere binary
+    # upgrade of a running daemon: the seed is not printed again for that.
+    if [[ " ${TASK_PLAN[*]} " =~ " install_phoenixd_service " ]]; then
         show_phoenixd_information
     fi
 }
