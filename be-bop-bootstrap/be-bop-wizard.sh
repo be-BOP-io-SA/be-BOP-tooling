@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.18"
+readonly SCRIPT_VERSION="2.5.21"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -573,7 +573,7 @@ wizard_file_fingerprint() {
     local template_rev
     case "${1:-bebop_config}" in
         bebop_config) template_rev="2026022302" ;;
-        nginx_config) template_rev="2026111801" ;;
+        nginx_config) template_rev="2026122201" ;;
         bebop_cli_wrapper) template_rev="2026010601" ;;
         bebop_cli_sudoers) template_rev="2026010601" ;;
     esac
@@ -2121,6 +2121,13 @@ configure_bebop_site() {
     # shellcheck disable=SC2064  # TMPDIR should be expanded here (and not on trap).
     trap "rm -rf $TMPDIR" RETURN 2>/dev/null || true
 
+    # Upstreams are written as 127.0.0.1, never as "localhost". be-BOP and
+    # Garage listen on IPv4 only. nginx resolves "localhost" once, when it
+    # starts, with getaddrinfo(AI_ADDRCONFIG): if the host has an IPv6 address
+    # (even link-local) but no IPv4 address yet at that moment, as happens when
+    # nginx starts before DHCP has finished, the answer is ::1 alone. Every
+    # request then gets a 502 until nginx is restarted.
+
     if [[ "$domain" = "localhost" ]]; then
         # Localhost configuration (HTTP only)
         awk -v fp="$(wizard_file_fingerprint nginx_config)" '{gsub(/@file_fingerprint@/, fp); print}' > "$TMPDIR/be-BOP.conf" << 'EOF'
@@ -2147,7 +2154,7 @@ server {
     }
 
     location / {
-        proxy_pass http://localhost:3000;
+        proxy_pass http://127.0.0.1:3000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -2166,7 +2173,7 @@ server {
     client_max_body_size 1000M;
 
     location / {
-        proxy_pass http://localhost:3900;
+        proxy_pass http://127.0.0.1:3900;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -2256,7 +2263,7 @@ server {
     }
 
     location / {
-        proxy_pass http://localhost:3000;
+        proxy_pass http://127.0.0.1:3000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -2289,7 +2296,7 @@ server {
     client_max_body_size 1000M;
 
     location / {
-        proxy_pass http://localhost:3900;
+        proxy_pass http://127.0.0.1:3900;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -2832,7 +2839,7 @@ remove_legacy_minio() {
     if [[ -f /etc/nginx/sites-available/be-BOP.conf ]] && \
        grep -q "proxy_pass http://localhost:9000" /etc/nginx/sites-available/be-BOP.conf 2>/dev/null; then
         log_info "Updating nginx S3 proxy: MinIO (9000) → Garage (3900)"
-        run_privileged sed -i 's|proxy_pass http://localhost:9000|proxy_pass http://localhost:3900|' /etc/nginx/sites-available/be-BOP.conf
+        run_privileged sed -i 's|proxy_pass http://localhost:9000|proxy_pass http://127.0.0.1:3900|' /etc/nginx/sites-available/be-BOP.conf
         run_privileged systemctl reload nginx
     fi
 
