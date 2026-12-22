@@ -46,7 +46,7 @@
 # The “wizard” part is simply automation done with a bit of common sense.
 set -eEuo pipefail
 
-readonly SCRIPT_VERSION="2.5.20"
+readonly SCRIPT_VERSION="2.5.21"
 readonly SCRIPT_NAME="be-bop-wizard"
 readonly SESSION_ID="wizard-$(date +%s)-$$"
 
@@ -1376,12 +1376,16 @@ plan_setup_tasks() {
         fi
     fi
 
-    # An installed phoenixd whose version differs from PHOENIXD_VERSION is
-    # upgraded: bumping PHOENIXD_VERSION must reach hosts already installed,
-    # not only fresh ones. Only the binary changes; the seed and the data
-    # under /var/lib/phoenixd are not touched.
+    # An installed phoenixd older than PHOENIXD_VERSION is upgraded: bumping
+    # PHOENIXD_VERSION must reach hosts already installed, not only fresh ones.
+    # Only the binary changes; the seed and the data under /var/lib/phoenixd are
+    # not touched. A newer one is left alone: never downgrade.
     local phoenixd_outdated=false
-    if has_fact "phoenixd_version" && [[ "$(get_fact "phoenixd_version")" != "$PHOENIXD_VERSION" ]]; then
+    local phoenixd_installed_version
+    if has_fact "phoenixd_version" &&
+        phoenixd_installed_version="$(get_fact "phoenixd_version")" &&
+        [[ "$phoenixd_installed_version" != "$PHOENIXD_VERSION" ]] &&
+        [[ "$(printf '%s\n%s\n' "$phoenixd_installed_version" "$PHOENIXD_VERSION" | sort -V | head -n 1)" == "$phoenixd_installed_version" ]]; then
         phoenixd_outdated=true
     fi
 
